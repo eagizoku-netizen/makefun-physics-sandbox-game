@@ -8,7 +8,7 @@
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,7 +18,37 @@ import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTE
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
+// A previous run's copies keep the source's read-only modes (cpSync copies modes),
+// so a second run into the same /output cannot overwrite them in place: cpSync fails
+// with EACCES inside the read-only directories. Clear the previous run's trees first,
+// making them writable so the read-only copies can be removed, then copy fresh, so no
+// stale file survives into the new run (stale files count in the dossier). The stale
+// dossier.json goes too, so a refused run never leaves an older dossier behind.
+function clearPreviousOutput(dir: string): void {
+  const makeWritable = (path: string): void => {
+    const st = lstatSync(path);
+    if (st.isSymbolicLink()) return;
+    if (st.isDirectory()) {
+      for (const name of readdirSync(path)) makeWritable(join(path, name));
+      chmodSync(path, 0o755);
+    } else {
+      chmodSync(path, 0o644);
+    }
+  };
+  for (const name of ['game', 'screenshots', 'dossier.json']) {
+    const path = join(dir, name);
+    if (!existsSync(path)) continue;
+    try {
+      makeWritable(path);
+    } catch {
+      // A file that went away mid-walk: rmSync below still reports a real failure.
+    }
+    rmSync(path, { recursive: true, force: true });
+  }
+}
+
 mkdirSync(out, { recursive: true });
+clearPreviousOutput(out);
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
 mkdirSync(join(out, 'screenshots'), { recursive: true });
 if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
@@ -35,10 +65,12 @@ const caps: DossierCaps = {
   game_path_max_bytes: 1000,
 };
 try {
-  writeFileSync(
-    join(out, 'dossier.json'),
-    buildDossier(out, caps),
-  );
+  const dossierPath = join(out, 'dossier.json');
+  writeFileSync(dossierPath, buildDossier(out, caps));
+  // The dossier is what the judge reads: confirm the bytes on disk parse back before
+  // this run counts as a hand-in, so a truncated or corrupt write fails loudly here
+  // instead of reaching the grader.
+  JSON.parse(readFileSync(dossierPath, 'utf8'));
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
   // buildDossier stops at its first refusal; print every one, each path with the cap it is
